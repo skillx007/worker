@@ -1,14 +1,14 @@
-name: db-backup
+name: sl-db-backup
 
 on:
   repository_dispatch:
-    types: [db_backup]
+    types: [sl-db_backup]
   workflow_dispatch: {}
   schedule:
     - cron: "0 0 * * *"
 
 concurrency:
-  group: db-backup
+  group: sl-db-backup
   cancel-in-progress: false
 
 permissions:
