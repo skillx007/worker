@@ -1,0 +1,141 @@
+name: db-backup
+
+on:
+  repository_dispatch:
+    types: [db_backup]
+  workflow_dispatch: {}
+  schedule:
+    - cron: "0 0 * * *"
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backup-and-upload:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 35
+    steps:
+      - name: Load secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.7
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ secrets.SKILLX_INFISICAL_PROJECT_SLUG }}
+          env-slug: prod
+          secret-path: /backend
+          recursive: true
+          export-type: env
+
+      - name: Prepare SSH key
+        id: ssh
+        shell: bash
+        run: |
+          : "${DROPLET_HOST:?missing DROPLET_HOST from Infisical}"
+          : "${DROPLET_USER:?missing DROPLET_USER from Infisical}"
+          : "${DROPLET_SSH_KEY:?missing DROPLET_SSH_KEY from Infisical}"
+
+          umask 077
+          key_path="$(mktemp "$RUNNER_TEMP/send-letter-backup-key.XXXXXXXX")"
+          printf '%b\n' "$DROPLET_SSH_KEY" > "$key_path"
+          if ! ssh-keygen -y -P '' -f "$key_path" >/dev/null 2>&1; then
+            rm -f -- "$key_path"
+            echo '::error::DROPLET_SSH_KEY must be a private key usable without a passphrase.'
+            exit 1
+          fi
+          printf 'key_path=%s\n' "$key_path" >> "$GITHUB_OUTPUT"
+
+      - name: Back up SQLite and upload to R2
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          DROPLET_APP_DIR: ${{ env.DROPLET_APP_DIR }}
+          R2_BACKUP_ACCESS_KEY_ID: ${{ env.R2_BACKUP_ACCESS_KEY_ID }}
+          R2_BACKUP_SECRET_ACCESS_KEY: ${{ env.R2_BACKUP_SECRET_ACCESS_KEY }}
+          R2_BACKUP_BUCKET: ${{ env.R2_BACKUP_BUCKET }}
+          R2_ACCOUNT_ID: ${{ env.R2_ACCOUNT_ID }}
+        with:
+          host: ${{ env.DROPLET_HOST }}
+          username: ${{ env.DROPLET_USER }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ vars.DROPLET_SSH_FINGERPRINT }}
+          envs: DROPLET_APP_DIR,R2_BACKUP_ACCESS_KEY_ID,R2_BACKUP_SECRET_ACCESS_KEY,R2_BACKUP_BUCKET,R2_ACCOUNT_ID
+          command_timeout: 30m
+          script: |
+            set -euo pipefail
+            umask 077
+            : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR}"
+            : "${R2_BACKUP_ACCESS_KEY_ID:?missing R2_BACKUP_ACCESS_KEY_ID}"
+            : "${R2_BACKUP_SECRET_ACCESS_KEY:?missing R2_BACKUP_SECRET_ACCESS_KEY}"
+            : "${R2_BACKUP_BUCKET:?missing R2_BACKUP_BUCKET}"
+            : "${R2_ACCOUNT_ID:?missing R2_ACCOUNT_ID}"
+            cd -- "$DROPLET_APP_DIR"
+
+            container_id="$(docker compose ps -q api)"
+            if [[ -z "$container_id" ]] || [[ "$(docker inspect --format='{{.State.Health.Status}}' "$container_id")" != healthy ]]; then
+              echo '::error::The Send Letter API container must be running and healthy.'
+              exit 1
+            fi
+
+            timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+            filename="send-letter-${timestamp}.sqlite"
+            object_key="db-backups/send-letter/${timestamp:0:4}-${timestamp:4:2}/${filename}"
+            work_dir="$(mktemp -d /tmp/send-letter-upload.XXXXXXXX)"
+            container_tmp=''
+            cleanup() {
+              if [[ -n "$container_tmp" ]]; then
+                docker exec "$container_id" rm -f -- "$container_tmp/snapshot.sqlite" "$container_tmp/snapshot.sqlite-wal" "$container_tmp/snapshot.sqlite-shm" "$container_tmp/snapshot.sqlite-journal" || true
+                docker exec "$container_id" rmdir -- "$container_tmp" || true
+              fi
+              rm -f -- "$work_dir/$filename"
+              rmdir -- "$work_dir"
+            }
+            trap cleanup EXIT
+            trap 'exit 1' HUP INT TERM
+
+            container_tmp="$(docker exec "$container_id" mktemp -d /tmp/send-letter-backup.XXXXXXXX)"
+            snapshot="$container_tmp/snapshot.sqlite"
+            docker exec "$container_id" node server/backup.mjs "$snapshot"
+            docker exec "$container_id" node --input-type=module -e '
+              import { DatabaseSync } from "node:sqlite";
+              const db = new DatabaseSync(process.argv[1], { readOnly: true });
+              try {
+                const result = db.prepare("PRAGMA quick_check").all();
+                if (result.length !== 1 || result[0].quick_check !== "ok") throw new Error("SQLite backup failed quick_check.");
+              } finally {
+                db.close();
+              }
+            ' "$snapshot"
+            docker exec "$container_id" cat -- "$snapshot" > "$work_dir/$filename"
+            size="$(stat -c %s "$work_dir/$filename")"
+            if [[ "$size" -lt 1024 ]]; then
+              echo '::error::The SQLite backup is unexpectedly small.'
+              exit 1
+            fi
+
+            export AWS_ACCESS_KEY_ID="$R2_BACKUP_ACCESS_KEY_ID"
+            export AWS_SECRET_ACCESS_KEY="$R2_BACKUP_SECRET_ACCESS_KEY"
+            aws_r2() {
+              docker run --rm --mount "type=bind,source=$work_dir,target=/backup,readonly" \
+                -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION=auto \
+                -e AWS_REQUEST_CHECKSUM_CALCULATION=when_required \
+                amazon/aws-cli:latest --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" --no-cli-pager "$@"
+            }
+
+            aws_r2 s3 cp "/backup/$filename" "s3://${R2_BACKUP_BUCKET}/${object_key}" --only-show-errors
+            remote_size="$(aws_r2 s3api head-object --bucket "$R2_BACKUP_BUCKET" --key "$object_key" --query ContentLength --output text)"
+            if [[ "$remote_size" != "$size" ]]; then
+              echo '::error::The R2 object size differs from the SQLite snapshot.'
+              exit 1
+            fi
+            printf 'Backup uploaded and verified by size: %s (%s bytes)\n' "$object_key" "$size"
+
+      - name: Remove runner SSH key
+        if: ${{ always() && steps.ssh.outputs.key_path != '' }}
+        env:
+          KEY_PATH: ${{ steps.ssh.outputs.key_path }}
+        run: rm -f -- "$KEY_PATH"
