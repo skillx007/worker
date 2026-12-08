@@ -1,14 +1,14 @@
-name: sl-db-backup
+name: db-backup
 
 on:
   repository_dispatch:
-    types: [sl-db_backup]
+    types: [db_backup]
   workflow_dispatch: {}
   schedule:
     - cron: "0 0 * * *"
 
 concurrency:
-  group: sl-db-backup
+  group: db-backup
   cancel-in-progress: false
 
 permissions:
@@ -53,7 +53,7 @@ jobs:
       - name: Back up SQLite and upload to R2
         uses: appleboy/ssh-action@v1.2.0
         env:
-          DROPLET_APP_DIR: ${{ env.DROPLET_APP_DIR }}
+          DROPLET_APP_DIR_SL: ${{ env.DROPLET_APP_DIR_SL }}
           R2_BACKUP_ACCESS_KEY_ID: ${{ env.R2_BACKUP_ACCESS_KEY_ID }}
           R2_BACKUP_SECRET_ACCESS_KEY: ${{ env.R2_BACKUP_SECRET_ACCESS_KEY }}
           R2_BACKUP_BUCKET: ${{ env.R2_BACKUP_BUCKET }}
@@ -63,17 +63,17 @@ jobs:
           username: ${{ env.DROPLET_USER }}
           key_path: ${{ steps.ssh.outputs.key_path }}
           fingerprint: ${{ vars.DROPLET_SSH_FINGERPRINT }}
-          envs: DROPLET_APP_DIR,R2_BACKUP_ACCESS_KEY_ID,R2_BACKUP_SECRET_ACCESS_KEY,R2_BACKUP_BUCKET,R2_ACCOUNT_ID
+          envs: DROPLET_APP_DIR_SL,R2_BACKUP_ACCESS_KEY_ID,R2_BACKUP_SECRET_ACCESS_KEY,R2_BACKUP_BUCKET,R2_ACCOUNT_ID
           command_timeout: 30m
           script: |
             set -euo pipefail
             umask 077
-            : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR}"
+            : "${DROPLET_APP_DIR_SL:?missing DROPLET_APP_DIR_SL}"
             : "${R2_BACKUP_ACCESS_KEY_ID:?missing R2_BACKUP_ACCESS_KEY_ID}"
             : "${R2_BACKUP_SECRET_ACCESS_KEY:?missing R2_BACKUP_SECRET_ACCESS_KEY}"
             : "${R2_BACKUP_BUCKET:?missing R2_BACKUP_BUCKET}"
             : "${R2_ACCOUNT_ID:?missing R2_ACCOUNT_ID}"
-            cd -- "$DROPLET_APP_DIR"
+            cd -- "$DROPLET_APP_DIR_SL"
 
             container_id="$(docker compose ps -q api)"
             if [[ -z "$container_id" ]] || [[ "$(docker inspect --format='{{.State.Health.Status}}' "$container_id")" != healthy ]]; then
