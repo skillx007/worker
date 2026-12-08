@@ -73,7 +73,19 @@ jobs:
             : "${R2_BACKUP_SECRET_ACCESS_KEY:?missing R2_BACKUP_SECRET_ACCESS_KEY}"
             : "${R2_BACKUP_BUCKET:?missing R2_BACKUP_BUCKET}"
             : "${R2_ACCOUNT_ID:?missing R2_ACCOUNT_ID}"
-            cd -- "$DROPLET_APP_DIR_SL"
+            if ! cd -- "$DROPLET_APP_DIR_SL" || [[ ! -f compose.yaml ]]; then
+              echo '::error::DROPLET_APP_DIR_SL must point to the deployed Send Letter directory containing compose.yaml.'
+              exit 1
+            fi
+
+            if ! services="$(docker compose config --services)"; then
+              echo '::error::Could not read the Compose configuration in DROPLET_APP_DIR_SL.'
+              exit 1
+            fi
+            if ! grep -Fxq api <<< "$services"; then
+              echo '::error::The Compose project in DROPLET_APP_DIR_SL has no api service. Check the Infisical directory and any COMPOSE_FILE override.'
+              exit 1
+            fi
 
             container_id="$(docker compose ps -q api)"
             if [[ -z "$container_id" ]] || [[ "$(docker inspect --format='{{.State.Health.Status}}' "$container_id")" != healthy ]]; then
