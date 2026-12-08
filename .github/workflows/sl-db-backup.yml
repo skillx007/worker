@@ -95,7 +95,7 @@ jobs:
 
             timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
             filename="send-letter-${timestamp}.sqlite"
-            object_key="db-backups/send-letter/${timestamp:0:4}-${timestamp:4:2}/${filename}"
+            object_key="send-letter/${timestamp:0:4}-${timestamp:4:2}/${filename}"
             work_dir="$(mktemp -d /tmp/send-letter-upload.XXXXXXXX)"
             container_tmp=''
             cleanup() {
