@@ -1,0 +1,182 @@
+# Install this file as .github/workflows/sl-prod-deploy.yml in skillx007/worker.
+name: Send Letter production deploy
+
+on:
+  repository_dispatch:
+    types: [sl-prod-deploy]
+  workflow_dispatch: {}
+
+concurrency:
+  group: sl-prod-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      frontend-digest: ${{ steps.frontend.outputs.digest }}
+      api-digest: ${{ steps.api.outputs.digest }}
+    steps:
+      - name: Validate deployment request
+        if: github.event_name == 'repository_dispatch'
+        shell: bash
+        env:
+          SOURCE_REPOSITORY: ${{ github.event.client_payload.repository }}
+          SOURCE_REF: ${{ github.event.client_payload.ref }}
+          REQUESTED_SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_REPOSITORY" != skillx007/sl || "$SOURCE_REF" != main || ! "$REQUESTED_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo '::error::Expected a deployment request from skillx007/sl main with a full commit SHA.'
+            exit 1
+          fi
+
+      - name: Check out Send Letter main
+        uses: actions/checkout@v4
+        with:
+          repository: skillx007/sl
+          ref: main
+          token: ${{ secrets.SL_PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Select current revision
+        id: source
+        shell: bash
+        env:
+          REQUESTED_SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          if [[ -n "$REQUESTED_SHA" && "$sha" != "$REQUESTED_SHA" ]]; then
+            echo 'Skipping a dispatch superseded by a newer main commit.'
+            exit 0
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        if: steps.source.outputs.sha != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify application
+        if: steps.source.outputs.sha != ''
+        run: |
+          npm ci
+          npm run test:api
+
+      - name: Set up Docker Buildx
+        if: steps.source.outputs.sha != ''
+        uses: docker/setup-buildx-action@v3
+
+      - name: Sign in to GHCR
+        if: steps.source.outputs.sha != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push frontend
+        if: steps.source.outputs.sha != ''
+        id: frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: frontend
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/skillx007/sl-frontend:${{ steps.source.outputs.sha }}
+          labels: org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+
+      - name: Build and push API
+        if: steps.source.outputs.sha != ''
+        id: api
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: api
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/skillx007/sl-api:${{ steps.source.outputs.sha }}
+          labels: org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.sha != '' && vars.SL_PRODUCTION_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    steps:
+      - name: Check out the verified deployment script
+        uses: actions/checkout@v4
+        with:
+          repository: skillx007/sl
+          ref: ${{ needs.build.outputs.sha }}
+          token: ${{ secrets.SL_PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Load deployment credentials from Infisical
+        uses: Infisical/secrets-action@v1.0.7
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ secrets.SKILLX_INFISICAL_PROJECT_SLUG }}
+          env-slug: prod
+          secret-path: /backend
+          export-type: env
+
+      - name: Prepare SSH key
+        id: ssh
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DROPLET_HOST:?Missing DROPLET_HOST}"
+          : "${DROPLET_USER:?Missing DROPLET_USER}"
+          : "${DROPLET_SSH_KEY:?Missing DROPLET_SSH_KEY}"
+          : "${DROPLET_APP_DIR_SL:?Missing DROPLET_APP_DIR_SL}"
+          : "${GHCR_PAT:?Missing GHCR_PAT}"
+          umask 077
+          key_path="$(mktemp "$RUNNER_TEMP/send-letter-deploy-key.XXXXXXXX")"
+          printf '%b\n' "$DROPLET_SSH_KEY" > "$key_path"
+          if ! ssh-keygen -y -P '' -f "$key_path" >/dev/null 2>&1; then
+            rm -f -- "$key_path"
+            echo '::error::DROPLET_SSH_KEY must be a private key usable without a passphrase.'
+            exit 1
+          fi
+          printf 'key_path=%s\n' "$key_path" >> "$GITHUB_OUTPUT"
+
+      - name: Update Send Letter on the droplet
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          SL_SOURCE_SHA: ${{ needs.build.outputs.sha }}
+          SL_FRONTEND_IMAGE: ghcr.io/skillx007/sl-frontend@${{ needs.build.outputs.frontend-digest }}
+          SL_API_IMAGE: ghcr.io/skillx007/sl-api@${{ needs.build.outputs.api-digest }}
+          DROPLET_APP_DIR_SL: ${{ env.DROPLET_APP_DIR_SL }}
+          GHCR_USERNAME: ${{ vars.GHCR_USERNAME || github.repository_owner }}
+          GHCR_PAT: ${{ env.GHCR_PAT }}
+        with:
+          host: ${{ env.DROPLET_HOST }}
+          username: ${{ env.DROPLET_USER }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ vars.DROPLET_SSH_FINGERPRINT }}
+          envs: SL_SOURCE_SHA,SL_FRONTEND_IMAGE,SL_API_IMAGE,DROPLET_APP_DIR_SL,GHCR_USERNAME,GHCR_PAT
+          command_timeout: 15m
+          script_path: deploy/deploy-ghcr.sh
+
+      - name: Remove runner SSH key
+        if: always() && steps.ssh.outputs.key_path != ''
+        shell: bash
+        env:
+          KEY_PATH: ${{ steps.ssh.outputs.key_path }}
+        run: rm -f -- "$KEY_PATH"
