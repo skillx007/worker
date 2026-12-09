@@ -197,7 +197,7 @@ jobs:
 
             exec 9>"$(git rev-parse --git-path send-letter-deploy.lock)"
             flock -n 9 || { echo '::error::Another Send Letter deployment is running.'; exit 1; }
-            if ! git diff --quiet -- || ! git diff --cached --quiet --; then
+            if ! git diff --quiet -- . ':(exclude,top).env' || ! git diff --cached --quiet --; then
               echo '::error::Commit or move tracked changes out of the droplet checkout before deploying.'
               exit 1
             fi
@@ -212,6 +212,10 @@ jobs:
               echo '::error::The droplet checkout cannot advance to the requested main commit.'
               exit 1
             fi
+            if [[ -n "$(git ls-tree --name-only "$SL_SOURCE_SHA" -- .env)" ]]; then
+              echo '::error::The deployment revision must leave the runtime .env untracked.'
+              exit 1
+            fi
 
             staging="$(mktemp -d ./.env.deploy.XXXXXXXX)"
             rollback_needed=false
@@ -220,8 +224,8 @@ jobs:
             finish() {
               local result=$?
               if [[ "$rollback_needed" == true ]]; then
-                echo '::warning::Deployment failed. Restoring the previous checkout and image configuration.'
-                if mv -f -- "$staging/previous.env" .env && git switch --detach "$previous_sha"; then
+                echo '::warning::Deployment failed. Restoring the previous checkout and runtime configuration.'
+                if git switch --detach "$previous_sha" && mv -f -- "$staging/previous.env" .env; then
                   if [[ "$containers_changed" == true ]] && ! docker compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 120 frontend api proxy; then
                     echo '::error::The previous deployment could not be restarted. Inspect the droplet before retrying.'
                   fi
@@ -237,6 +241,50 @@ jobs:
             trap 'exit 1' HUP INT TERM
 
             cp -- .env "$staging/previous.env"
+            compose_identity() {
+              docker compose "$@" config --format json 2>/dev/null |
+                python3 -c 'import json, sys; config = json.load(sys.stdin); print(config["name"], config["volumes"]["sqlite"]["name"])' 2>/dev/null
+            }
+            if ! previous_identity="$(compose_identity)"; then
+              echo '::error::Could not resolve the current Compose project and SQLite volume.'
+              exit 1
+            fi
+
+            if ! (
+              set -a
+              . /etc/infisical.env || exit 1
+              set +a
+              : "${INFISICAL_CLIENT_ID:?Missing INFISICAL_CLIENT_ID}"
+              : "${INFISICAL_CLIENT_SECRET:?Missing INFISICAL_CLIENT_SECRET}"
+              : "${INFISICAL_PROJECT_ID:?Missing INFISICAL_PROJECT_ID}"
+              export INFISICAL_DISABLE_UPDATE_CHECK=true
+              token="$(infisical login --method=universal-auth --client-id="$INFISICAL_CLIENT_ID" --client-secret="$INFISICAL_CLIENT_SECRET" --plain --silent)" || exit 1
+              [[ -n "$token" ]] || exit 1
+              infisical export --silent --token="$token" --projectId="$INFISICAL_PROJECT_ID" --env=prod --path=/slenv --format=json
+            ) 2>/dev/null | python3 -c '
+            import json
+            import re
+            import sys
+
+            runtime = {}
+            for secret in json.load(sys.stdin):
+                key = secret["key"]
+                if key.startswith(("DROPLET_", "GHCR_", "INFISICAL_")) or key in ("SL_FRONTEND_IMAGE", "SL_API_IMAGE"):
+                    continue
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                    sys.exit(1)
+                runtime[key] = secret["value"]
+            if not runtime:
+                sys.exit(1)
+            for key, value in runtime.items():
+                encoded = json.dumps(value, ensure_ascii=False).replace("$", "$$")
+                print(f"{key}={encoded}")
+            ' > "$staging/next.env" 2>/dev/null; then
+              echo '::error::Could not export runtime settings from Infisical prod /slenv. Check the droplet CLI, Python 3, and /etc/infisical.env access.'
+              exit 1
+            fi
+            printf 'SL_FRONTEND_IMAGE=%s\nSL_API_IMAGE=%s\n' "$frontend_image" "$api_image" >> "$staging/next.env"
+
             mkdir -- "$staging/docker"
             printf '%s\n' "$GHCR_PAT" | docker --config "$staging/docker" login ghcr.io --username "$GHCR_USERNAME" --password-stdin
             unset GHCR_PAT
@@ -250,12 +298,21 @@ jobs:
             done
             rm -rf -- "$staging/docker"
 
-            awk '!/^[[:space:]]*(export[[:space:]]+)?SL_(FRONTEND|API)_IMAGE[[:space:]]*=/' .env > "$staging/next.env"
-            printf 'SL_FRONTEND_IMAGE=%s\nSL_API_IMAGE=%s\n' "$frontend_image" "$api_image" >> "$staging/next.env"
             rollback_needed=true
+            # Older revisions tracked .env. Its deployed contents are backed up above.
+            if git ls-files --error-unmatch -- .env >/dev/null 2>&1; then
+              git restore --worktree -- .env
+            fi
             git switch --detach "$SL_SOURCE_SHA"
+            if ! next_identity="$(compose_identity --env-file "$staging/next.env")"; then
+              echo '::error::Compose could not load the Infisical runtime settings.'
+              exit 1
+            fi
+            if [[ "$next_identity" != "$previous_identity" ]]; then
+              echo '::error::The Infisical settings would change the Compose project or SQLite volume.'
+              exit 1
+            fi
             mv -f -- "$staging/next.env" .env
-            docker compose config --quiet
 
             containers_changed=true
             docker compose up -d --no-build --pull missing --force-recreate --wait --wait-timeout 120 frontend api proxy
