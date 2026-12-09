@@ -28,7 +28,7 @@ jobs:
           client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
           project-slug: ${{ secrets.SKILLX_INFISICAL_PROJECT_SLUG }}
           env-slug: prod
-          secret-path: /backend
+          secret-path: /slenv
           recursive: true
           export-type: env
 
