@@ -1,0 +1,172 @@
+# Install as .github/workflows/pawora-prod-deploy.yml in skillx007/worker.
+name: Pawora production deployment
+
+on:
+  repository_dispatch:
+    types: [pawora-prod-deploy]
+  workflow_dispatch: {}
+
+concurrency:
+  group: pawora-prod-deploy
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.repository == 'skillx007/worker' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      digest: ${{ steps.image.outputs.digest }}
+    services:
+      db:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: pawora
+          POSTGRES_PASSWORD: pawora_ci
+          POSTGRES_DB: pawora_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U pawora -d pawora_test"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    steps:
+      - name: Validate deployment request
+        if: github.event_name == 'repository_dispatch'
+        shell: bash
+        env:
+          SOURCE_REPOSITORY: ${{ github.event.client_payload.repository }}
+          SOURCE_REF: ${{ github.event.client_payload.ref }}
+          REQUESTED_SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_REPOSITORY" != skillx007/pawora || "$SOURCE_REF" != main || ! "$REQUESTED_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo '::error::Expected a request from skillx007/pawora main with a full commit SHA.'
+            exit 1
+          fi
+
+      - name: Check out Pawora main
+        uses: actions/checkout@v4
+        with:
+          repository: skillx007/pawora
+          ref: refs/heads/main
+          token: ${{ secrets.PAWORA_PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Select current revision
+        id: source
+        shell: bash
+        env:
+          REQUESTED_SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          if [[ -n "$REQUESTED_SHA" && "$sha" != "$REQUESTED_SHA" ]]; then
+            echo 'Skipping a dispatch superseded by a newer main commit.'
+            exit 0
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        if: steps.source.outputs.sha != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Verify Pawora
+        if: steps.source.outputs.sha != ''
+        shell: bash
+        env:
+          DATABASE_URL: postgresql://pawora:pawora_ci@127.0.0.1:${{ job.services.db.ports[5432] }}/pawora_test
+        run: |
+          set -euo pipefail
+          export SESSION_SECRET="$(openssl rand -hex 32)"
+          npm install --global pnpm@10.34.10
+          pnpm install --frozen-lockfile
+          pnpm generate
+          pnpm migrate
+          pnpm test
+          pnpm lint
+          pnpm openapi
+          git diff --exit-code -- docs/openapi.json
+
+      - name: Set up Docker Buildx
+        if: steps.source.outputs.sha != ''
+        uses: docker/setup-buildx-action@v3
+
+      - name: Sign in to GHCR
+        if: steps.source.outputs.sha != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish Pawora
+        if: steps.source.outputs.sha != ''
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/skillx007/pawora:${{ steps.source.outputs.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/skillx007/pawora
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.sha != '' && needs.build.outputs.digest != '' && vars.PAWORA_PRODUCTION_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the release scripts
+        uses: actions/checkout@v4
+        with:
+          repository: skillx007/pawora
+          ref: ${{ needs.build.outputs.sha }}
+          token: ${{ secrets.PAWORA_PRIVATE_REPO_PAT }}
+          persist-credentials: false
+
+      - name: Deploy the release to the VPS
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.PAWORA_VPS_HOST }}
+          VPS_USER: ${{ secrets.PAWORA_VPS_USER }}
+          VPS_KEY: ${{ secrets.PAWORA_VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ vars.PAWORA_VPS_KNOWN_HOSTS }}
+          VPS_PORT: ${{ vars.PAWORA_VPS_PORT || '22' }}
+          APP_DIR: ${{ vars.PAWORA_VPS_APP_DIR }}
+          SOURCE_SHA: ${{ needs.build.outputs.sha }}
+          IMAGE: ghcr.io/skillx007/pawora@${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          : "${VPS_KEY:?Missing PAWORA_VPS_SSH_KEY}"
+          : "${VPS_KNOWN_HOSTS:?Missing PAWORA_VPS_KNOWN_HOSTS}"
+          if [[ ! "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || ! "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ||
+                ! "$VPS_PORT" =~ ^[0-9]{1,5}$ || ! "$APP_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ||
+                ! "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ || ! "$IMAGE" =~ ^ghcr\.io/skillx007/pawora@sha256:[a-f0-9]{64}$ ]]; then
+            echo '::error::Check the VPS connection settings and release identifiers.'
+            exit 1
+          fi
+          umask 077
+          ssh_dir="$(mktemp -d "$RUNNER_TEMP/pawora-ssh.XXXXXXXX")"
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$VPS_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          # Bash reads the whole group before commands run, keeping the script off their stdin.
+          { printf '{\n'; cat deploy/release.sh; printf '\n} </dev/null\n'; } > "$ssh_dir/release.sh"
+          ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -i "$ssh_dir/key" \
+            -p "$VPS_PORT" -l "$VPS_USER" "$VPS_HOST" \
+            "bash -s -- $APP_DIR $SOURCE_SHA $IMAGE" < "$ssh_dir/release.sh"
