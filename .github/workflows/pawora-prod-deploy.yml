@@ -144,7 +144,7 @@ jobs:
           VPS_USER: ${{ secrets.PAWORA_VPS_USER }}
           VPS_KEY: ${{ secrets.PAWORA_VPS_SSH_KEY }}
           VPS_KNOWN_HOSTS: ${{ vars.PAWORA_VPS_KNOWN_HOSTS }}
-          VPS_PORT: ${{ vars.PAWORA_VPS_PORT || '22' }}
+          VPS_PORT: ${{ vars.PAWORA_VPS_PORT || '22122' }}
           APP_DIR: ${{ vars.PAWORA_VPS_APP_DIR }}
           SOURCE_SHA: ${{ needs.build.outputs.sha }}
           IMAGE: ghcr.io/skillx007/pawora@${{ needs.build.outputs.digest }}
