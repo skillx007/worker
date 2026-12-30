@@ -1,0 +1,114 @@
+# Install as .github/workflows/pawora-db-backup.yml in skillx007/worker.
+name: Pawora database backup
+
+on:
+  repository_dispatch:
+    types: [pawora-db-backup]
+  workflow_dispatch: {}
+  schedule:
+    - cron: '0 0 * * *'
+
+concurrency:
+  group: pawora-db-backup
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  backup-and-upload:
+    if: >-
+      github.repository == 'skillx007/worker' && github.ref_name == github.event.repository.default_branch &&
+      (github.event_name == 'workflow_dispatch' || vars.PAWORA_DB_BACKUP_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 35
+    steps:
+      - name: Back up PostgreSQL and upload to R2
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.PAWORA_VPS_HOST }}
+          VPS_USER: ${{ secrets.PAWORA_VPS_USER }}
+          VPS_KEY: ${{ secrets.PAWORA_VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ vars.PAWORA_VPS_KNOWN_HOSTS }}
+          VPS_PORT: ${{ vars.PAWORA_VPS_PORT || '22' }}
+          APP_DIR: ${{ vars.PAWORA_VPS_APP_DIR }}
+          R2_ACCOUNT_ID: ${{ vars.PAWORA_BACKUP_R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.PAWORA_BACKUP_R2_BUCKET }}
+          R2_KEY: ${{ secrets.PAWORA_BACKUP_R2_ACCESS_KEY_ID }}
+          R2_SECRET: ${{ secrets.PAWORA_BACKUP_R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          : "${VPS_KEY:?Missing PAWORA_VPS_SSH_KEY}"
+          : "${VPS_KNOWN_HOSTS:?Missing PAWORA_VPS_KNOWN_HOSTS}"
+          : "${R2_KEY:?Missing PAWORA_BACKUP_R2_ACCESS_KEY_ID}"
+          : "${R2_SECRET:?Missing PAWORA_BACKUP_R2_SECRET_ACCESS_KEY}"
+          if [[ ! "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || ! "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ||
+                ! "$VPS_PORT" =~ ^[0-9]{1,5}$ || ! "$APP_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ||
+                ! "$R2_ACCOUNT_ID" =~ ^[a-f0-9]{32}$ || ! "$R2_BUCKET" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
+            echo '::error::Check the VPS connection settings and the backup R2 account and bucket.'
+            exit 1
+          fi
+
+          umask 077
+          ssh_dir="$(mktemp -d "$RUNNER_TEMP/pawora-backup-ssh.XXXXXXXX")"
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$VPS_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+
+          # Send credentials over SSH stdin and keep them out of the remote command line.
+          {
+            printf 'export AWS_ACCESS_KEY_ID=%q AWS_SECRET_ACCESS_KEY=%q\n' "$R2_KEY" "$R2_SECRET"
+            printf 'app_dir=%q account=%q bucket=%q run=%q\n' "$APP_DIR" "$R2_ACCOUNT_ID" "$R2_BUCKET" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            cat <<'REMOTE'
+          {
+            set -euo pipefail
+            umask 077
+
+            fail() { printf 'Pawora backup: %s\n' "$*" >&2; exit 1; }
+
+            cd -- "$app_dir"
+            [[ -f docker-compose.yml && -r .env && "$(git rev-parse --show-prefix)" == '' ]] ||
+              fail 'Expected the production checkout root with docker-compose.yml and .env.'
+            command -v aws >/dev/null || fail 'Install AWS CLI v2 on the VPS.'
+
+            # Share the deployment lock so the dump cannot overlap a schema migration.
+            exec 9>"$(git rev-parse --git-path pawora-deploy.lock)"
+            flock -s -w 600 9 || fail 'Timed out waiting for deployment to finish.'
+
+            compose() { docker compose --env-file .env -f docker-compose.yml "$@"; }
+            timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+            filename="pawora-${timestamp}-${run}.dump"
+            object_key="paw-db-backups/${timestamp:0:4}-${timestamp:4:2}/$filename"
+            work_dir="$(mktemp -d /tmp/pawora-db-backup.XXXXXXXX)"
+            dump="$work_dir/$filename"
+            trap 'rm -f -- "$dump"; rmdir -- "$work_dir"' EXIT
+            trap 'exit 1' HUP INT TERM
+
+            compose exec -T db pg_dump --no-password --username=pawora --format=custom --dbname=pawora > "$dump"
+            [[ -s "$dump" ]] || fail 'PostgreSQL produced an empty backup.'
+            # Read and decompress the archive without applying it to a database.
+            compose exec -T db pg_restore --exit-on-error --file=/dev/null < "$dump"
+            exec 9>&-
+
+            size="$(stat -c %s -- "$dump")"
+            checksum="$(sha256sum -- "$dump")"
+            checksum="${checksum%% *}"
+            export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+            export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+            aws_r2() {
+              aws --region auto --endpoint-url "https://${account}.r2.cloudflarestorage.com" --no-cli-pager "$@"
+            }
+
+            aws_r2 s3 cp "$dump" "s3://${bucket}/${object_key}" --only-show-errors --metadata "sha256=$checksum"
+            remote="$(aws_r2 s3api head-object --bucket "$bucket" --key "$object_key" \
+              --query '[ContentLength, Metadata.sha256]' --output text)"
+            read -r remote_size remote_checksum <<< "$remote"
+            [[ "$remote_size" == "$size" && "$remote_checksum" == "$checksum" ]] ||
+              fail 'R2 object size or checksum metadata does not match the archive.'
+            printf 'Backup uploaded and verified by size and checksum metadata: %s (%s bytes)\n' "$object_key" "$size"
+          } </dev/null
+          REMOTE
+          } | ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -i "$ssh_dir/key" \
+            -p "$VPS_PORT" -l "$VPS_USER" "$VPS_HOST" 'bash -s'
