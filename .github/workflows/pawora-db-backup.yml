@@ -23,28 +23,37 @@ jobs:
     environment: production
     timeout-minutes: 35
     steps:
+      - name: Load secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.7
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ secrets.SKILLX_INFISICAL_PROJECT_SLUG }}
+          env-slug: prod
+          secret-path: /pawora
+          recursive: true
+          export-type: env
+
       - name: Back up PostgreSQL and upload to R2
         shell: bash
         env:
-          VPS_HOST: ${{ secrets.PAWORA_VPS_HOST }}
-          VPS_USER: ${{ secrets.PAWORA_VPS_USER }}
-          VPS_KEY: ${{ secrets.PAWORA_VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ vars.PAWORA_VPS_KNOWN_HOSTS }}
+          DROPLET_SSH_FINGERPRINT: ${{ vars.DROPLET_SSH_FINGERPRINT }}
           VPS_PORT: ${{ vars.PAWORA_VPS_PORT || '22122' }}
-          APP_DIR: ${{ vars.PAWORA_VPS_APP_DIR }}
-          R2_ACCOUNT_ID: ${{ vars.PAWORA_BACKUP_R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.PAWORA_BACKUP_R2_BUCKET }}
-          R2_KEY: ${{ secrets.PAWORA_BACKUP_R2_ACCESS_KEY_ID }}
-          R2_SECRET: ${{ secrets.PAWORA_BACKUP_R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          : "${VPS_KEY:?Missing PAWORA_VPS_SSH_KEY}"
-          : "${VPS_KNOWN_HOSTS:?Missing PAWORA_VPS_KNOWN_HOSTS}"
-          : "${R2_KEY:?Missing PAWORA_BACKUP_R2_ACCESS_KEY_ID}"
-          : "${R2_SECRET:?Missing PAWORA_BACKUP_R2_SECRET_ACCESS_KEY}"
-          if [[ ! "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || ! "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ||
-                ! "$VPS_PORT" =~ ^[0-9]{1,5}$ || ! "$APP_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ||
-                ! "$R2_ACCOUNT_ID" =~ ^[a-f0-9]{32}$ || ! "$R2_BUCKET" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
+          : "${DROPLET_HOST:?Missing DROPLET_HOST from Infisical}"
+          : "${DROPLET_USER:?Missing DROPLET_USER from Infisical}"
+          : "${DROPLET_SSH_KEY:?Missing DROPLET_SSH_KEY from Infisical}"
+          : "${DROPLET_APP_DIR_PAWORA:?Missing DROPLET_APP_DIR_PAWORA from Infisical}"
+          : "${DROPLET_SSH_FINGERPRINT:?Missing DROPLET_SSH_FINGERPRINT in GitHub variables}"
+          : "${R2_BACKUP_ACCESS_KEY_ID:?Missing R2_BACKUP_ACCESS_KEY_ID from Infisical}"
+          : "${R2_BACKUP_SECRET_ACCESS_KEY:?Missing R2_BACKUP_SECRET_ACCESS_KEY from Infisical}"
+          : "${R2_BACKUP_BUCKET:?Missing R2_BACKUP_BUCKET from Infisical}"
+          : "${R2_ACCOUNT_ID:?Missing R2_ACCOUNT_ID from Infisical}"
+          if [[ ! "$DROPLET_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || ! "$DROPLET_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ||
+                ! "$VPS_PORT" =~ ^[0-9]{1,5}$ || ! "$DROPLET_APP_DIR_PAWORA" =~ ^/[a-zA-Z0-9_./-]+$ ||
+                ! "$R2_ACCOUNT_ID" =~ ^[a-f0-9]{32}$ || ! "$R2_BACKUP_BUCKET" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
             echo '::error::Check the VPS connection settings and the backup R2 account and bucket.'
             exit 1
           fi
@@ -52,13 +61,30 @@ jobs:
           umask 077
           ssh_dir="$(mktemp -d "$RUNNER_TEMP/pawora-backup-ssh.XXXXXXXX")"
           trap 'rm -rf -- "$ssh_dir"' EXIT
-          printf '%s\n' "$VPS_KEY" > "$ssh_dir/key"
-          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          printf '%b\n' "$DROPLET_SSH_KEY" | tr -d '\r' > "$ssh_dir/key"
+          if ! ssh-keygen -y -P '' -f "$ssh_dir/key" >/dev/null 2>&1; then
+            echo '::error::DROPLET_SSH_KEY must be a private key usable without a passphrase.'
+            exit 1
+          fi
+
+          # Trust only a scanned host key that matches the independently verified fingerprint.
+          ssh-keyscan -T 10 -p "$VPS_PORT" "$DROPLET_HOST" > "$ssh_dir/host_keys"
+          while IFS= read -r host_key; do
+            printf '%s\n' "$host_key" > "$ssh_dir/candidate"
+            if read -r _ fingerprint _ < <(ssh-keygen -lf "$ssh_dir/candidate") &&
+               [[ "$fingerprint" == "$DROPLET_SSH_FINGERPRINT" ]]; then
+              printf '%s\n' "$host_key" >> "$ssh_dir/known_hosts"
+            fi
+          done < "$ssh_dir/host_keys"
+          if [[ ! -s "$ssh_dir/known_hosts" ]]; then
+            echo '::error::No VPS host key matched DROPLET_SSH_FINGERPRINT.'
+            exit 1
+          fi
 
           # Send credentials over SSH stdin and keep them out of the remote command line.
           {
-            printf 'export AWS_ACCESS_KEY_ID=%q AWS_SECRET_ACCESS_KEY=%q\n' "$R2_KEY" "$R2_SECRET"
-            printf 'app_dir=%q account=%q bucket=%q run=%q\n' "$APP_DIR" "$R2_ACCOUNT_ID" "$R2_BUCKET" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            printf 'export AWS_ACCESS_KEY_ID=%q AWS_SECRET_ACCESS_KEY=%q\n' "$R2_BACKUP_ACCESS_KEY_ID" "$R2_BACKUP_SECRET_ACCESS_KEY"
+            printf 'app_dir=%q account=%q bucket=%q run=%q\n' "$DROPLET_APP_DIR_PAWORA" "$R2_ACCOUNT_ID" "$R2_BACKUP_BUCKET" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             cat <<'REMOTE'
           {
             set -euo pipefail
@@ -69,6 +95,10 @@ jobs:
             cd -- "$app_dir"
             [[ -f docker-compose.yml && -r .env && "$(git rev-parse --show-prefix)" == '' ]] ||
               fail 'Expected the production checkout root with docker-compose.yml and .env.'
+            case "$(git remote get-url origin)" in
+              https://github.com/skillx007/pawora|https://github.com/skillx007/pawora.git|git@github.com:skillx007/pawora.git|ssh://git@github.com/skillx007/pawora.git) ;;
+              *) fail 'The checkout origin must be skillx007/pawora.' ;;
+            esac
             command -v aws >/dev/null || fail 'Install AWS CLI v2 on the VPS.'
 
             # Share the deployment lock so the dump cannot overlap a schema migration.
@@ -110,5 +140,5 @@ jobs:
           REMOTE
           } | ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -i "$ssh_dir/key" \
-            -p "$VPS_PORT" -l "$VPS_USER" "$VPS_HOST" 'bash -s'
+            -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$ssh_dir/known_hosts" -i "$ssh_dir/key" \
+            -p "$VPS_PORT" -l "$DROPLET_USER" "$DROPLET_HOST" 'bash -s'

@@ -137,23 +137,34 @@ jobs:
           token: ${{ secrets.PAWORA_PRIVATE_REPO_PAT }}
           persist-credentials: false
 
+      - name: Load secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.7
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ secrets.SKILLX_INFISICAL_PROJECT_SLUG }}
+          env-slug: prod
+          secret-path: /pawora
+          recursive: true
+          export-type: env
+
       - name: Deploy the release to the VPS
         shell: bash
         env:
-          VPS_HOST: ${{ secrets.PAWORA_VPS_HOST }}
-          VPS_USER: ${{ secrets.PAWORA_VPS_USER }}
-          VPS_KEY: ${{ secrets.PAWORA_VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ vars.PAWORA_VPS_KNOWN_HOSTS }}
+          DROPLET_SSH_FINGERPRINT: ${{ vars.DROPLET_SSH_FINGERPRINT }}
           VPS_PORT: ${{ vars.PAWORA_VPS_PORT || '22122' }}
-          APP_DIR: ${{ vars.PAWORA_VPS_APP_DIR }}
           SOURCE_SHA: ${{ needs.build.outputs.sha }}
           IMAGE: ghcr.io/skillx007/pawora@${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
-          : "${VPS_KEY:?Missing PAWORA_VPS_SSH_KEY}"
-          : "${VPS_KNOWN_HOSTS:?Missing PAWORA_VPS_KNOWN_HOSTS}"
-          if [[ ! "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || ! "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ||
-                ! "$VPS_PORT" =~ ^[0-9]{1,5}$ || ! "$APP_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ||
+          : "${DROPLET_HOST:?Missing DROPLET_HOST from Infisical}"
+          : "${DROPLET_USER:?Missing DROPLET_USER from Infisical}"
+          : "${DROPLET_SSH_KEY:?Missing DROPLET_SSH_KEY from Infisical}"
+          : "${DROPLET_APP_DIR_PAWORA:?Missing DROPLET_APP_DIR_PAWORA from Infisical}"
+          : "${DROPLET_SSH_FINGERPRINT:?Missing DROPLET_SSH_FINGERPRINT in GitHub variables}"
+          if [[ ! "$DROPLET_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || ! "$DROPLET_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ||
+                ! "$VPS_PORT" =~ ^[0-9]{1,5}$ || ! "$DROPLET_APP_DIR_PAWORA" =~ ^/[a-zA-Z0-9_./-]+$ ||
                 ! "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ || ! "$IMAGE" =~ ^ghcr\.io/skillx007/pawora@sha256:[a-f0-9]{64}$ ]]; then
             echo '::error::Check the VPS connection settings and release identifiers.'
             exit 1
@@ -161,12 +172,29 @@ jobs:
           umask 077
           ssh_dir="$(mktemp -d "$RUNNER_TEMP/pawora-ssh.XXXXXXXX")"
           trap 'rm -rf -- "$ssh_dir"' EXIT
-          printf '%s\n' "$VPS_KEY" > "$ssh_dir/key"
-          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          printf '%b\n' "$DROPLET_SSH_KEY" | tr -d '\r' > "$ssh_dir/key"
+          if ! ssh-keygen -y -P '' -f "$ssh_dir/key" >/dev/null 2>&1; then
+            echo '::error::DROPLET_SSH_KEY must be a private key usable without a passphrase.'
+            exit 1
+          fi
+
+          # Trust only a scanned host key that matches the independently verified fingerprint.
+          ssh-keyscan -T 10 -p "$VPS_PORT" "$DROPLET_HOST" > "$ssh_dir/host_keys"
+          while IFS= read -r host_key; do
+            printf '%s\n' "$host_key" > "$ssh_dir/candidate"
+            if read -r _ fingerprint _ < <(ssh-keygen -lf "$ssh_dir/candidate") &&
+               [[ "$fingerprint" == "$DROPLET_SSH_FINGERPRINT" ]]; then
+              printf '%s\n' "$host_key" >> "$ssh_dir/known_hosts"
+            fi
+          done < "$ssh_dir/host_keys"
+          if [[ ! -s "$ssh_dir/known_hosts" ]]; then
+            echo '::error::No VPS host key matched DROPLET_SSH_FINGERPRINT.'
+            exit 1
+          fi
           # Bash reads the whole group before commands run, keeping the script off their stdin.
           { printf '{\n'; cat deploy/release.sh; printf '\n} </dev/null\n'; } > "$ssh_dir/release.sh"
           ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -i "$ssh_dir/key" \
-            -p "$VPS_PORT" -l "$VPS_USER" "$VPS_HOST" \
-            "bash -s -- $APP_DIR $SOURCE_SHA $IMAGE" < "$ssh_dir/release.sh"
+            -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$ssh_dir/known_hosts" -i "$ssh_dir/key" \
+            -p "$VPS_PORT" -l "$DROPLET_USER" "$DROPLET_HOST" \
+            "bash -s -- $DROPLET_APP_DIR_PAWORA $SOURCE_SHA $IMAGE" < "$ssh_dir/release.sh"
