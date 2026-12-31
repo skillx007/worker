@@ -38,7 +38,6 @@ jobs:
       - name: Back up PostgreSQL and upload to R2
         shell: bash
         env:
-          DROPLET_SSH_FINGERPRINT: ${{ vars.DROPLET_SSH_FINGERPRINT }}
           VPS_PORT: ${{ vars.PAWORA_VPS_PORT || '22122' }}
         run: |
           set -euo pipefail
@@ -46,7 +45,7 @@ jobs:
           : "${DROPLET_USER:?Missing DROPLET_USER from Infisical}"
           : "${DROPLET_SSH_KEY:?Missing DROPLET_SSH_KEY from Infisical}"
           : "${DROPLET_APP_DIR_PAWORA:?Missing DROPLET_APP_DIR_PAWORA from Infisical}"
-          : "${DROPLET_SSH_FINGERPRINT:?Missing DROPLET_SSH_FINGERPRINT in GitHub variables}"
+          : "${DROPLET_SSH_FINGERPRINT:?Missing DROPLET_SSH_FINGERPRINT from Infisical prod:/pawora}"
           : "${R2_BACKUP_ACCESS_KEY_ID:?Missing R2_BACKUP_ACCESS_KEY_ID from Infisical}"
           : "${R2_BACKUP_SECRET_ACCESS_KEY:?Missing R2_BACKUP_SECRET_ACCESS_KEY from Infisical}"
           : "${R2_BACKUP_BUCKET:?Missing R2_BACKUP_BUCKET from Infisical}"

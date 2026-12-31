@@ -152,7 +152,6 @@ jobs:
       - name: Deploy the release to the VPS
         shell: bash
         env:
-          DROPLET_SSH_FINGERPRINT: ${{ vars.DROPLET_SSH_FINGERPRINT }}
           VPS_PORT: ${{ vars.PAWORA_VPS_PORT || '22122' }}
           SOURCE_SHA: ${{ needs.build.outputs.sha }}
           IMAGE: ghcr.io/skillx007/pawora@${{ needs.build.outputs.digest }}
@@ -162,7 +161,7 @@ jobs:
           : "${DROPLET_USER:?Missing DROPLET_USER from Infisical}"
           : "${DROPLET_SSH_KEY:?Missing DROPLET_SSH_KEY from Infisical}"
           : "${DROPLET_APP_DIR_PAWORA:?Missing DROPLET_APP_DIR_PAWORA from Infisical}"
-          : "${DROPLET_SSH_FINGERPRINT:?Missing DROPLET_SSH_FINGERPRINT in GitHub variables}"
+          : "${DROPLET_SSH_FINGERPRINT:?Missing DROPLET_SSH_FINGERPRINT from Infisical prod:/pawora}"
           if [[ ! "$DROPLET_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ || ! "$DROPLET_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ||
                 ! "$VPS_PORT" =~ ^[0-9]{1,5}$ || ! "$DROPLET_APP_DIR_PAWORA" =~ ^/[a-zA-Z0-9_./-]+$ ||
                 ! "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ || ! "$IMAGE" =~ ^ghcr\.io/skillx007/pawora@sha256:[a-f0-9]{64}$ ]]; then
