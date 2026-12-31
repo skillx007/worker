@@ -179,11 +179,12 @@ jobs:
 
           # Trust only a scanned host key that matches the independently verified fingerprint.
           ssh-keyscan -T 10 -p "$VPS_PORT" "$DROPLET_HOST" > "$ssh_dir/host_keys"
-          while IFS= read -r host_key; do
-            printf '%s\n' "$host_key" > "$ssh_dir/candidate"
-            if read -r _ fingerprint _ < <(ssh-keygen -lf "$ssh_dir/candidate") &&
+          while read -r host key_type key_data extra; do
+            [[ -n "$host" && "$host" != \#* && -n "$key_type" && -n "$key_data" && -z "$extra" ]] || continue
+            printf '%s %s\n' "$key_type" "$key_data" > "$ssh_dir/candidate"
+            if read -r _ fingerprint _ < <(ssh-keygen -E sha256 -lf "$ssh_dir/candidate" 2>/dev/null) &&
                [[ "$fingerprint" == "$DROPLET_SSH_FINGERPRINT" ]]; then
-              printf '%s\n' "$host_key" >> "$ssh_dir/known_hosts"
+              printf '%s %s %s\n' "$host" "$key_type" "$key_data" >> "$ssh_dir/known_hosts"
             fi
           done < "$ssh_dir/host_keys"
           if [[ ! -s "$ssh_dir/known_hosts" ]]; then
