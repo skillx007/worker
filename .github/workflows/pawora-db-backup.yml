@@ -99,8 +99,6 @@ jobs:
               https://github.com/skillx007/pawora|https://github.com/skillx007/pawora.git|git@github.com:skillx007/pawora.git|ssh://git@github.com/skillx007/pawora.git) ;;
               *) fail 'The checkout origin must be skillx007/pawora.' ;;
             esac
-            command -v aws >/dev/null || fail 'Install AWS CLI v2 on the VPS.'
-
             # Share the deployment lock so the dump cannot overlap a schema migration.
             exec 9>"$(git rev-parse --git-path pawora-deploy.lock)"
             flock -s -w 600 9 || fail 'Timed out waiting for deployment to finish.'
@@ -126,10 +124,14 @@ jobs:
             export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
             export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
             aws_r2() {
-              aws --region auto --endpoint-url "https://${account}.r2.cloudflarestorage.com" --no-cli-pager "$@"
+              docker run --rm --mount "type=bind,source=$work_dir,target=/backup,readonly" \
+                -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
+                -e AWS_REQUEST_CHECKSUM_CALCULATION -e AWS_RESPONSE_CHECKSUM_VALIDATION \
+                amazon/aws-cli:latest --region auto --endpoint-url "https://${account}.r2.cloudflarestorage.com" \
+                --no-cli-pager "$@"
             }
 
-            aws_r2 s3 cp "$dump" "s3://${bucket}/${object_key}" --only-show-errors --metadata "sha256=$checksum"
+            aws_r2 s3 cp "/backup/$filename" "s3://${bucket}/${object_key}" --only-show-errors --metadata "sha256=$checksum"
             remote="$(aws_r2 s3api head-object --bucket "$bucket" --key "$object_key" \
               --query '[ContentLength, Metadata.sha256]' --output text)"
             read -r remote_size remote_checksum <<< "$remote"
